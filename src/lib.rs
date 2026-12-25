@@ -222,7 +222,9 @@ impl TernaryDecisionTree {
     }
 
     pub fn predict(&self, features: &[Feature]) -> Option<Ternary> {
-        self.root.as_ref().map(|node| Self::predict_node(node, features))
+        self.root
+            .as_ref()
+            .map(|node| Self::predict_node(node, features))
     }
 
     fn predict_node(node: &TreeNode, features: &[Feature]) -> Ternary {
@@ -254,7 +256,10 @@ impl TernaryDecisionTree {
         match node {
             TreeNode::Leaf { .. } => 1,
             TreeNode::Internal {
-                left, middle, right, ..
+                left,
+                middle,
+                right,
+                ..
             } => {
                 Self::count_leaves_node(left)
                     + Self::count_leaves_node(middle)
@@ -306,10 +311,7 @@ impl TernaryDecisionTree {
                     confidence: 1.0,
                     count: filtered.len(),
                 };
-                let leaf_acc = validation
-                    .iter()
-                    .filter(|(_, l)| leaf_label == *l)
-                    .count();
+                let leaf_acc = validation.iter().filter(|(_, l)| leaf_label == *l).count();
 
                 if leaf_acc >= internal_acc {
                     leaf_node
@@ -329,7 +331,12 @@ pub struct RandomForest {
 }
 
 impl RandomForest {
-    pub fn new(n_trees: usize, max_depth: usize, min_samples: usize, n_features_per_split: usize) -> Self {
+    pub fn new(
+        n_trees: usize,
+        max_depth: usize,
+        min_samples: usize,
+        n_features_per_split: usize,
+    ) -> Self {
         let trees = (0..n_trees)
             .map(|_| TernaryDecisionTree::new(max_depth, min_samples))
             .collect();
@@ -659,10 +666,7 @@ mod tests {
 
     #[test]
     fn test_decision_tree_zero_features() {
-        let samples = vec![
-            (vec![], Ternary::Neg),
-            (vec![], Ternary::Pos),
-        ];
+        let samples = vec![(vec![], Ternary::Neg), (vec![], Ternary::Pos)];
         let mut tree = TernaryDecisionTree::new(5, 1);
         tree.fit(&samples);
         // Should still produce a prediction
