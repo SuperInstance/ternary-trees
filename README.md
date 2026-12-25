@@ -74,11 +74,11 @@ fn main() {
 
 ## How It Works
 
-`TernaryDecisionTree::fit` recursively splits the training set. At each node, it evaluates all features at thresholds `-1` and `0`, computing the information gain (parent entropy minus weighted child entropy) of each three-way split. The best split becomes the node's decision rule. Splitting stops when purity reaches 95%, `max_depth` is exceeded, or too few samples remain.
+`TernaryDecisionTree::fit` recursively splits the training set. At each node, it evaluates all features at thresholds `-1` and `0`, computing the information gain (parent entropy minus weighted child entropy) of each three-way split. The best split becomes the node's decision rule. A split needs at least two branches with samples; an empty branch answers with its parent's majority (and counts as a leaf). Splitting stops when purity reaches 95%, `max_depth` is reached, too few samples remain, or no single split gains anything. Splits are chosen one at a time, so a pattern like XOR, where no single feature helps, gives one leaf.
 
-**RandomForest** creates `n_trees` decision trees, each trained on a bootstrap sample (sampling with replacement). Prediction is by majority vote across trees. **Feature importance** permutes each feature and measures the accuracy drop.
+**RandomForest** creates `n_trees` decision trees, each trained on a bootstrap sample (sampling with replacement). Each split tries `n_features_per_split` random features first, and the rest only if those gain nothing. The randomness is seeded: the same data gives the same forest. Prediction is by majority vote across trees; ties go to `Neg`, then `Zero`. **Feature importance** shuffles each feature's column 10 times and averages the accuracy drop.
 
-**Pruning** is bottom-up: for each internal node, it compares validation accuracy of the subtree vs. a single leaf. If the leaf does no worse, the subtree is replaced.
+**Pruning** is bottom-up: validation rows are sent down the tree, and each internal node compares its subtree with a single leaf on the rows that reach it. If the leaf does no worse, the subtree is replaced. A node no row reaches is left alone.
 
 ## Use Cases
 

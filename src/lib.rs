@@ -44,7 +44,7 @@ pub type Sample = (Vec<Feature>, Ternary);
 
 /// Compute ternary entropy.
 pub fn ternary_entropy(counts: [usize; 3]) -> f64 {
-    let total = counts[0] + counts[1] + counts[2] as usize;
+    let total = counts[0] + counts[1] + counts[2];
     if total == 0 {
         return 0.0;
     }
@@ -117,11 +117,28 @@ impl TernaryDecisionTree {
         }
     }
 
+    /// Build the tree. Ties in a majority go to `Neg`, then `Zero`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a sample has fewer features than the first one.
     pub fn fit(&mut self, samples: &[Sample]) {
-        self.root = Some(self.build_tree(samples, 0));
+        self.fit_subset(samples, usize::MAX, &mut Rng(0));
     }
 
-    fn build_tree(&self, samples: &[Sample], depth: usize) -> TreeNode {
+    /// As `fit`, but each split looks at `per_split` random features first and
+    /// at the others only if none of those gains anything.
+    fn fit_subset(&mut self, samples: &[Sample], per_split: usize, rng: &mut Rng) {
+        self.root = Some(self.build_tree(samples, 0, per_split, rng));
+    }
+
+    fn build_tree(
+        &self,
+        samples: &[Sample],
+        depth: usize,
+        per_split: usize,
+        rng: &mut Rng,
+    ) -> TreeNode {
         let counts = count_labels(samples);
         let total = counts[0] + counts[1] + counts[2];
         let majority_label = majority(samples);
@@ -147,7 +164,15 @@ impl TernaryDecisionTree {
 
         let parent_entropy = ternary_entropy(counts);
 
-        for fi in 0..n_features {
+        let mut order: Vec<usize> = (0..n_features).collect();
+        if per_split < n_features {
+            rng.shuffle(&mut order);
+        }
+
+        for (tried, &fi) in order.iter().enumerate() {
+            if tried >= per_split && best_gain >= 1e-10 {
+                break;
+            }
             for &thresh in &[-1i8, 0i8] {
                 let mut left_counts = [0usize; 3];
                 let mut mid_counts = [0usize; 3];
@@ -175,7 +200,12 @@ impl TernaryDecisionTree {
                     }
                 }
 
-                if left_total == 0 || mid_total == 0 || right_total == 0 {
+                // A split must separate something: two branches at least.
+                let used = [left_total, mid_total, right_total]
+                    .iter()
+                    .filter(|&&n| n > 0)
+                    .count();
+                if used < 2 {
                     continue;
                 }
 
@@ -212,12 +242,25 @@ impl TernaryDecisionTree {
             }
         }
 
+        let mut child = |rows: &[Sample]| {
+            Box::new(if rows.is_empty() {
+                // No training row came here: answer as the parent would.
+                TreeNode::Leaf {
+                    label: majority_label,
+                    confidence: 0.0,
+                    count: 0,
+                }
+            } else {
+                self.build_tree(rows, depth + 1, per_split, rng)
+            })
+        };
+
         TreeNode::Internal {
             feature_idx: best_feat,
             threshold: best_thresh,
-            left: Box::new(self.build_tree(&left_samples, depth + 1)),
-            middle: Box::new(self.build_tree(&mid_samples, depth + 1)),
-            right: Box::new(self.build_tree(&right_samples, depth + 1)),
+            left: child(&left_samples),
+            middle: child(&mid_samples),
+            right: child(&right_samples),
         }
     }
 
@@ -268,57 +311,66 @@ impl TernaryDecisionTree {
         }
     }
 
-    /// Prune: convert internal nodes to leaves if it doesn't hurt accuracy.
+    /// Reduced-error pruning, bottom up. Each validation row is sent down the
+    /// tree; a node becomes a leaf, labelled with the majority of the rows that
+    /// reached it, if that gets at least as many of them right. A node no row
+    /// reaches is left alone.
     pub fn prune(&mut self, validation: &[Sample]) {
         if let Some(root) = self.root.take() {
-            self.root = Some(self.prune_node(root, validation));
+            self.root = Some(Self::prune_node(root, validation));
         }
     }
 
-    fn prune_node(&self, node: TreeNode, validation: &[Sample]) -> TreeNode {
-        match node {
-            TreeNode::Leaf { .. } => node,
-            TreeNode::Internal {
+    fn prune_node(node: TreeNode, rows: &[Sample]) -> TreeNode {
+        let TreeNode::Internal {
+            feature_idx,
+            threshold,
+            left,
+            middle,
+            right,
+        } = node
+        else {
+            return node;
+        };
+        if rows.is_empty() {
+            return TreeNode::Internal {
                 feature_idx,
                 threshold,
                 left,
                 middle,
                 right,
-            } => {
-                let left = Box::new(self.prune_node(*left, validation));
-                let middle = Box::new(self.prune_node(*middle, validation));
-                let right = Box::new(self.prune_node(*right, validation));
-
-                let internal_node = TreeNode::Internal {
-                    feature_idx,
-                    threshold,
-                    left: left.clone(),
-                    middle: middle.clone(),
-                    right: right.clone(),
-                };
-
-                // Compute accuracy with internal node
-                let internal_acc = validation
-                    .iter()
-                    .filter(|(f, l)| Self::predict_node(&internal_node, f) == *l)
-                    .count();
-
-                // Try converting to leaf
-                let filtered: Vec<Sample> = validation.to_vec();
-                let leaf_label = majority(&filtered);
-                let leaf_node = TreeNode::Leaf {
-                    label: leaf_label,
-                    confidence: 1.0,
-                    count: filtered.len(),
-                };
-                let leaf_acc = validation.iter().filter(|(_, l)| leaf_label == *l).count();
-
-                if leaf_acc >= internal_acc {
-                    leaf_node
-                } else {
-                    internal_node
-                }
+            };
+        }
+        let mut split: [Vec<Sample>; 3] = Default::default();
+        for row in rows {
+            let branch = match row.0[feature_idx].cmp(&threshold) {
+                std::cmp::Ordering::Less => 0,
+                std::cmp::Ordering::Equal => 1,
+                std::cmp::Ordering::Greater => 2,
+            };
+            split[branch].push(row.clone());
+        }
+        let internal = TreeNode::Internal {
+            feature_idx,
+            threshold,
+            left: Box::new(Self::prune_node(*left, &split[0])),
+            middle: Box::new(Self::prune_node(*middle, &split[1])),
+            right: Box::new(Self::prune_node(*right, &split[2])),
+        };
+        let label = majority(rows);
+        let as_leaf = rows.iter().filter(|(_, l)| *l == label).count();
+        let as_tree = rows
+            .iter()
+            .filter(|(f, l)| Self::predict_node(&internal, f) == *l)
+            .count();
+        if as_leaf >= as_tree {
+            TreeNode::Leaf {
+                label,
+                confidence: as_leaf as f64 / rows.len() as f64,
+                count: rows.len(),
             }
+        } else {
+            internal
         }
     }
 }
@@ -346,16 +398,19 @@ impl RandomForest {
         }
     }
 
+    /// Fit each tree on its own bootstrap sample (drawn with replacement). Each
+    /// split tries `n_features_per_split` random features first; 0 means all.
+    /// The random numbers are seeded, so a fit can be repeated exactly.
     pub fn fit(&mut self, samples: &[Sample]) {
         let n = samples.len();
-        for tree in &mut self.trees {
-            // Bootstrap sample
-            let mut bootstrap = Vec::with_capacity(n);
-            for _ in 0..n {
-                let idx = simple_hash(n) % n;
-                bootstrap.push(samples[idx].clone());
-            }
-            tree.fit(&bootstrap);
+        let per_split = match self.n_features_per_split {
+            0 => usize::MAX,
+            m => m,
+        };
+        for (t, tree) in self.trees.iter_mut().enumerate() {
+            let mut rng = Rng(t as u64);
+            let bootstrap: Vec<Sample> = (0..n).map(|_| samples[rng.below(n)].clone()).collect();
+            tree.fit_subset(&bootstrap, per_split, &mut rng);
         }
     }
 
@@ -379,25 +434,31 @@ impl RandomForest {
         }
     }
 
-    /// Compute feature importance via permutation.
+    /// Permutation importance: the drop in accuracy when one feature's column is
+    /// shuffled among the samples, averaged over 10 seeded shuffles. A feature
+    /// the samples do not have scores 0.
     pub fn feature_importance(&self, samples: &[Sample], n_features: usize) -> Vec<f64> {
+        const SHUFFLES: usize = 10;
         let baseline_acc = self.accuracy(samples);
-        let mut importance = vec![0.0; n_features];
-
-        for fi in 0..n_features {
-            let mut permuted = samples.to_vec();
-            // Simple permutation: reverse order of feature fi
-            let n = permuted.len();
-            for i in 0..n / 2 {
-                let j = n - 1 - i;
-                let tmp = permuted[i].0[fi];
-                permuted[i].0[fi] = permuted[j].0[fi];
-                permuted[j].0[fi] = tmp;
-            }
-            let perm_acc = self.accuracy(&permuted);
-            importance[fi] = baseline_acc - perm_acc;
-        }
-        importance
+        let mut rng = Rng(0);
+        (0..n_features)
+            .map(|fi| {
+                if samples.iter().any(|s| s.0.len() <= fi) {
+                    return 0.0;
+                }
+                let mut permuted = samples.to_vec();
+                let mut column: Vec<Feature> = samples.iter().map(|s| s.0[fi]).collect();
+                let mut drop = 0.0;
+                for _ in 0..SHUFFLES {
+                    rng.shuffle(&mut column);
+                    for (s, &v) in permuted.iter_mut().zip(&column) {
+                        s.0[fi] = v;
+                    }
+                    drop += baseline_acc - self.accuracy(&permuted);
+                }
+                drop / SHUFFLES as f64
+            })
+            .collect()
     }
 
     pub fn accuracy(&self, samples: &[Sample]) -> f64 {
@@ -412,9 +473,24 @@ impl RandomForest {
     }
 }
 
-/// Simple deterministic hash for bootstrap sampling.
-fn simple_hash(n: usize) -> usize {
-    n.wrapping_mul(1103515245).wrapping_add(12345)
+/// SplitMix64: a small seeded generator for sampling and shuffling.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        ((z ^ (z >> 31)) % n as u64) as usize
+    }
+
+    /// Fisher-Yates.
+    fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            items.swap(i, self.below(i + 1));
+        }
+    }
 }
 
 /// Compute Gini impurity for ternary labels.
@@ -436,6 +512,9 @@ pub fn gini_impurity(samples: &[Sample]) -> f64 {
 pub fn information_gain(parent: &[Sample], children: &[&[Sample]]) -> f64 {
     let parent_h = ternary_entropy(count_labels(parent));
     let parent_n = parent.len() as f64;
+    if parent.is_empty() {
+        return 0.0;
+    }
     let mut child_h = 0.0;
     for child in children {
         let w = child.len() as f64 / parent_n;
